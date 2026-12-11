@@ -5,6 +5,8 @@ A single-file Python/tkinter desktop app for inspecting a connected Android devi
 
 ![Python](https://img.shields.io/badge/python-3.x-blue) ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey)
 
+![Android logcat & screen viewer](screenshot.png)
+
 ## Features
 
 - **Device picker** with live **Connected / Not connected** status (polled via adb
