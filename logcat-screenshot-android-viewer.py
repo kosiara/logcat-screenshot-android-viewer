@@ -1,14 +1,49 @@
 #!/opt/homebrew/bin/python3.14
-"""Android logcat + screencast viewer.
+r"""Android logcat + screencast viewer.
 
 Top:    device picker + Connected / Not connected status.
-Middle: editable package combo (pre-filled with PACKAGE_PREFIX).
+Middle: editable package combo (pre-filled with PACKAGE_PREFIX); a trailing *
+        acts as a wildcard, e.g. "com*" follows every process starting with com.
 Left:   logcat of the selected package (Info / Warn / Error filter,
+        optional pretty-printing of JSON found in log lines,
+        Clear logcat = clear the device-side log buffer,
         LOG = save last hour to a chosen folder, PNG = screenshot to ~/Downloads).
 Right:  live screencast (H.264 stream decoded in-app; scrcpy button for
         a full interactive mirror window).
 
 Requires: adb on PATH, Pillow, PyAV (pip install av). scrcpy optional.
+
+Installing dependencies (macOS):
+
+    # Python with a modern Tk (the system Python's Tk 8.5 is broken on macOS)
+    brew install python-tk@3.14
+
+    # create a venv and install the Python packages
+    /opt/homebrew/bin/python3.14 -m venv .venv
+    .venv/bin/pip install -r requirements.txt   # or: pip install Pillow av
+
+    # optional, for the interactive mirror window
+    brew install scrcpy
+
+Then run with: .venv/bin/python logcat-screenshot-android-viewer.py
+
+Installing dependencies (Windows):
+
+    # Python from python.org already bundles a modern Tk (keep the
+    # "tcl/tk and IDLE" option checked in the installer)
+    winget install Python.Python.3.14
+
+    # create a venv and install the Python packages
+    python -m venv .venv
+    .venv\Scripts\pip install -r requirements.txt   # or: pip install Pillow av
+
+    # adb: install Android SDK platform-tools and add them to PATH,
+    # e.g. winget install Google.PlatformTools
+
+    # optional, for the interactive mirror window
+    winget install Genymobile.scrcpy
+
+Then run with: .venv\Scripts\python logcat-screenshot-android-viewer.py
 """
 
 # ======================================================================
@@ -18,6 +53,7 @@ PACKAGE_PREFIX = "com."
 # ======================================================================
 
 import io
+import json
 import queue
 import shutil
 import subprocess
@@ -80,6 +116,33 @@ def logcat_priority(line):
     """Priority letter from a '-v threadtime' logcat line, or None."""
     parts = line.split(None, 5)
     return parts[4] if len(parts) >= 5 and parts[4] in PRIORITY_ORDER else None
+
+
+_JSON_DECODER = json.JSONDecoder()
+
+
+def prettify_json(line):
+    """If the line contains a JSON object/array, expand it over indented
+    lines; otherwise return the line unchanged."""
+    tried = 0
+    for i, ch in enumerate(line):
+        if ch not in "{[":
+            continue
+        tried += 1
+        if tried > 8:            # don't rescan brace-heavy non-JSON lines
+            break
+        try:
+            obj, end = _JSON_DECODER.raw_decode(line, i)
+        except ValueError:
+            continue
+        if not isinstance(obj, (dict, list)) or not obj:
+            continue
+        pretty = json.dumps(obj, indent=2, ensure_ascii=False)
+        out = line[:i].rstrip() + "\n" + "\n".join(
+            "    " + l for l in pretty.splitlines())
+        rest = line[end:].strip()
+        return out + ("\n    " + rest if rest else "")
+    return line
 
 
 class App:
@@ -164,10 +227,16 @@ class App:
         self.level_combo.pack(side=LEFT, padx=6)
         self.level_combo.bind("<<ComboboxSelected>>",
                               lambda e: self._rerender_log())
+        self.pretty_json = BooleanVar(value=False)
+        Checkbutton(controls, text="pretty-print json",
+                    variable=self.pretty_json,
+                    command=self._rerender_log).pack(side=LEFT, padx=6)
         Button(controls, text="PNG", width=6,
                command=self._save_png).pack(side=RIGHT, padx=2)
         Button(controls, text="LOG", width=6,
                command=self._save_log).pack(side=RIGHT, padx=2)
+        Button(controls, text="Clear logcat",
+               command=self._clear_device_logcat).pack(side=RIGHT, padx=2)
 
         # Right column: screencast
         right = Frame(main, bg="#222222")
@@ -209,6 +278,20 @@ class App:
     def _open_scrcpy(self):
         if self.serial:
             self.procs.append(subprocess.Popen([SCRCPY, "-s", self.serial]))
+
+    def _clear_device_logcat(self):
+        if not (self.serial and self.connected):
+            messagebox.showwarning("Clear logcat", "No connected device.")
+            return
+        serial = self.serial
+
+        def work():
+            ok = run_adb(serial, "logcat", "-c", timeout=10) is not None
+            note = ("--- device logcat cleared ---" if ok
+                    else "--- failed to clear device logcat ---")
+            self.root.after(0, self._clear_log, note)
+
+        threading.Thread(target=work, daemon=True).start()
 
     # ------------------------------------------------------ Save buttons
 
@@ -296,30 +379,93 @@ class App:
             if not (serial and pkg):
                 time.sleep(1)
                 continue
-            pid = self._pid_of(pkg)
-            if not pid:
-                self.log_queue.put(("meta", f"--- waiting for {pkg} to run ---"))
-                while self.generation == gen and not pid:
-                    time.sleep(2)
-                    pid = self._pid_of(pkg)
-                if self.generation != gen:
-                    continue
-            self.log_queue.put(("meta", f"--- attached to {pkg} (pid {pid}) ---"))
-            proc = subprocess.Popen(
-                adb_cmd(serial, "logcat", "-v", "threadtime", "--pid", pid),
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            self.procs.append(proc)
-            for raw in proc.stdout:
-                if self.generation != gen:
-                    break
-                line = raw.decode(errors="replace").rstrip("\n")
-                prio = logcat_priority(line)
-                if prio:
-                    self.log_queue.put((prio, line))
-            proc.kill()
-            if self.generation == gen:   # process died (app restart?)
-                self.log_queue.put(("meta", f"--- {pkg} (pid {pid}) ended ---"))
-                time.sleep(1)
+            if pkg.endswith("*"):
+                self._logcat_wildcard(gen, serial, pkg[:-1])
+            else:
+                self._logcat_single(gen, serial, pkg)
+
+    def _logcat_single(self, gen, serial, pkg):
+        pid = self._pid_of(pkg)
+        if not pid:
+            self.log_queue.put(("meta", f"--- waiting for {pkg} to run ---"))
+            while self.generation == gen and not pid:
+                time.sleep(2)
+                pid = self._pid_of(pkg)
+            if self.generation != gen:
+                return
+        self.log_queue.put(("meta", f"--- attached to {pkg} (pid {pid}) ---"))
+        proc = subprocess.Popen(
+            adb_cmd(serial, "logcat", "-v", "threadtime", "--pid", pid),
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.procs.append(proc)
+        for raw in proc.stdout:
+            if self.generation != gen:
+                break
+            line = raw.decode(errors="replace").rstrip("\n")
+            prio = logcat_priority(line)
+            if prio:
+                self.log_queue.put((prio, line))
+        proc.kill()
+        if self.generation == gen:   # process died (app restart?)
+            self.log_queue.put(("meta", f"--- {pkg} (pid {pid}) ended ---"))
+            time.sleep(1)
+
+    def _pids_with_prefix(self, serial, prefix):
+        """{pid: process name} of running processes whose name starts
+        with prefix (app processes are named after their package)."""
+        out = run_adb(serial, "shell", "ps", "-A", "-o", "PID,ARGS",
+                      timeout=5) or ""
+        pids = {}
+        for line in out.splitlines()[1:]:
+            parts = line.split(None, 1)
+            if (len(parts) == 2 and parts[0].isdigit()
+                    and parts[1].startswith(prefix)):
+                pids[parts[0]] = parts[1]
+        return pids
+
+    def _logcat_wildcard(self, gen, serial, prefix):
+        """Stream the whole-device logcat, keeping only lines whose PID
+        belongs to a process named <prefix>*; the PID set is refreshed
+        every 2 s so apps starting/stopping are picked up live."""
+        pids = self._pids_with_prefix(serial, prefix)
+        if not pids:
+            self.log_queue.put(
+                ("meta", f"--- waiting for a process matching {prefix}* ---"))
+            while self.generation == gen and not pids:
+                time.sleep(2)
+                pids = self._pids_with_prefix(serial, prefix)
+            if self.generation != gen:
+                return
+        self.log_queue.put(("meta",
+                            f"--- following {prefix}* "
+                            f"({len(pids)} running process(es)) ---"))
+        pid_set = set(pids)
+
+        def refresh():
+            nonlocal pid_set
+            while self.generation == gen:
+                time.sleep(2)
+                new = self._pids_with_prefix(serial, prefix)
+                if new:
+                    pid_set = set(new)
+
+        threading.Thread(target=refresh, daemon=True).start()
+        proc = subprocess.Popen(
+            adb_cmd(serial, "logcat", "-v", "threadtime"),
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.procs.append(proc)
+        for raw in proc.stdout:
+            if self.generation != gen:
+                break
+            line = raw.decode(errors="replace").rstrip("\n")
+            parts = line.split(None, 5)
+            if (len(parts) >= 5 and parts[4] in PRIORITY_ORDER
+                    and parts[2] in pid_set):
+                self.log_queue.put((parts[4], line))
+        proc.kill()
+        if self.generation == gen:
+            self.log_queue.put(("meta", "--- logcat stream ended ---"))
+            time.sleep(1)
 
     def _passes_filter(self, prio):
         if prio == "meta":
@@ -328,6 +474,8 @@ class App:
         return PRIORITY_ORDER.index(prio) >= PRIORITY_ORDER.index(minimum)
 
     def _append_log_line(self, prio, line):
+        if prio != "meta" and self.pretty_json.get():
+            line = prettify_json(line)
         self.log_text.insert(END, line + "\n",
                              prio if prio in ("W", "E", "F", "meta") else ())
 
