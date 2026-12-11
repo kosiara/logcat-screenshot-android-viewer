@@ -7,7 +7,8 @@ Middle: editable package combo (pre-filled with PACKAGE_PREFIX); a trailing *
 Left:   logcat of the selected package (Info / Warn / Error filter,
         optional pretty-printing of JSON found in log lines,
         Clear logcat = clear the device-side log buffer,
-        LOG = save last hour to a chosen folder, PNG = screenshot to ~/Downloads).
+        LOG = save last hour of logcat, PNG = screenshot; both go to the
+        destination folder — ~/Downloads until changed via "Change dst folder").
 Right:  live screencast (H.264 stream decoded in-app; scrcpy button for
         a full interactive mirror window).
 
@@ -161,6 +162,7 @@ class App:
         self.frame_image = None      # latest PIL image from the device
         self.frame_lock = threading.Lock()
         self.procs = []              # child processes to kill on exit
+        self.dest_dir = DOWNLOADS    # where LOG / PNG files are saved
 
         self._build_ui()
 
@@ -231,6 +233,8 @@ class App:
         Checkbutton(controls, text="pretty-print json",
                     variable=self.pretty_json,
                     command=self._rerender_log).pack(side=LEFT, padx=6)
+        Button(controls, text="Change dst folder",
+               command=self._change_dest_dir).pack(side=RIGHT, padx=2)
         Button(controls, text="PNG", width=6,
                command=self._save_png).pack(side=RIGHT, padx=2)
         Button(controls, text="LOG", width=6,
@@ -295,12 +299,16 @@ class App:
 
     # ------------------------------------------------------ Save buttons
 
+    def _change_dest_dir(self):
+        folder = filedialog.askdirectory(
+            title="Save logs / screenshots to…", initialdir=self.dest_dir)
+        if folder:
+            self.dest_dir = Path(folder)
+            self.log_queue.put(("meta", f"--- saving to {folder} ---"))
+
     def _save_log(self):
         if not (self.serial and self.connected):
             messagebox.showwarning("LOG", "No connected device.")
-            return
-        folder = filedialog.askdirectory(title="Save 1 hour of logcat to…")
-        if not folder:
             return
         since = (datetime.now() - timedelta(hours=1)
                  ).strftime("%m-%d %H:%M:%S.000")
@@ -313,7 +321,7 @@ class App:
             messagebox.showerror("LOG", "Failed to read logcat from device.")
             return
         name = (self.package or "device").replace("/", "_")
-        path = Path(folder) / (
+        path = self.dest_dir / (
             f"{name}_{datetime.now():%Y%m%d_%H%M%S}.log")
         path.write_text(out)
         messagebox.showinfo("LOG", f"Saved {len(out.splitlines())} lines to\n{path}")
@@ -327,7 +335,7 @@ class App:
         if not data:
             messagebox.showerror("PNG", "Failed to capture the screen.")
             return
-        path = DOWNLOADS / f"screen_{self.serial}_{datetime.now():%Y%m%d_%H%M%S}.png"
+        path = self.dest_dir / f"screen_{self.serial}_{datetime.now():%Y%m%d_%H%M%S}.png"
         path.write_bytes(data)
         messagebox.showinfo("PNG", f"Screenshot saved to\n{path}")
 
