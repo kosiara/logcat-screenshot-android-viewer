@@ -6,6 +6,8 @@ Middle: editable package combo (pre-filled with PACKAGE_PREFIX); a trailing *
         acts as a wildcard, e.g. "com*" follows every process starting with com.
 Left:   logcat of the selected package (Info / Warn / Error filter,
         optional pretty-printing of JSON found in log lines,
+        ONLY-BFF = show only matching BFF API exchanges (Configure opens a
+        popup for the API path prefix and what to include),
         Clear logcat = clear the device-side log buffer,
         LOG = save last hour of logcat, PNG = screenshot; both go to the
         destination folder — ~/Downloads until changed via "Change dst folder").
@@ -56,10 +58,12 @@ PACKAGE_PREFIX = "com."
 import io
 import json
 import queue
+import re
 import shutil
 import subprocess
 import threading
 import time
+from collections import namedtuple
 from datetime import datetime, timedelta
 from pathlib import Path
 from tkinter import *
@@ -80,6 +84,27 @@ DOWNLOADS = Path.home() / "Downloads"
 PRIORITY_ORDER = "VDIWEF"
 LEVEL_MIN = {"Info": "I", "Warn": "W", "Error": "E"}
 MAX_LOG_LINES = 20000
+
+DEFAULT_BFF_PREFIX = "/bff/"
+CONFIG_PATH = Path.home() / ".logcat-screenshot-android-viewer.json"
+URL_RE = re.compile(r"https?://\S+")
+HEADER_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+:\s")
+LogEntry = namedtuple("LogEntry", "prio line tag thread message cont")
+
+
+def load_config():
+    try:
+        data = json.loads(CONFIG_PATH.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_config(data):
+    try:
+        CONFIG_PATH.write_text(json.dumps(data, indent=2))
+    except OSError:
+        pass
 
 
 def adb_cmd(serial, *args):
@@ -113,10 +138,111 @@ def list_devices():
     return devices
 
 
+def parse_logcat_line(line):
+    """Parse a '-v threadtime' line into (tag, thread, priority, message).
+
+    Handles both the classic format (date time PID TID PRIORITY TAG: msg)
+    and the newer format that includes the process name and a combined
+    PID-TID (date time PID-TID TAG PROCESS PRIORITY msg).
+    Returns None when the line is not a logcat line (e.g. a continuation)."""
+    parts = line.split(None, 5)
+    if len(parts) < 5:
+        return None
+    # Newer format: date time PID-TID TAG PROCESS PRIORITY message
+    if "-" in parts[2]:
+        pid = parts[2].split("-", 1)[0]
+        rest = parts[5] if len(parts) == 6 else ""
+        if pid.isdigit() and rest and rest[0] in PRIORITY_ORDER:
+            return parts[3], parts[2], rest[0], rest[1:].lstrip()
+    # Classic format: date time PID TID PRIORITY TAG: message
+    if parts[4] in PRIORITY_ORDER:
+        tag_msg = parts[5] if len(parts) == 6 else ""
+        tag, sep, msg = tag_msg.partition(":")
+        return tag, f"{parts[2]}-{parts[3]}", parts[4], msg.lstrip()
+    return None
+
+
 def logcat_priority(line):
     """Priority letter from a '-v threadtime' logcat line, or None."""
-    parts = line.split(None, 5)
-    return parts[4] if len(parts) >= 5 and parts[4] in PRIORITY_ORDER else None
+    parsed = parse_logcat_line(line)
+    return parsed[2] if parsed else None
+
+
+def extract_url(message):
+    m = URL_RE.search(message)
+    return m.group(0) if m else ""
+
+
+class BffMatcher:
+    """Decide which log entries belong to BFF API calls matching a prefix.
+
+    Network blocks are tracked per thread: an OkHttp exchange starts with
+    '--> METHOD url', followed by headers/body until '--> END', then
+    '<-- status url', headers/body until '<-- END HTTP'."""
+
+    def __init__(self, prefix, show_headers, show_end_markers,
+                 show_other_tags):
+        self.prefix = prefix
+        self.show_headers = show_headers
+        self.show_end_markers = show_end_markers
+        self.show_other_tags = show_other_tags
+        self._blocks = {}          # thread -> {matched, headers_done}
+        self._last_included = False
+
+    def accepts(self, entry):
+        if entry.prio == "meta":
+            self._last_included = False
+            return True
+        if entry.cont:
+            ok = self._last_included
+            self._last_included = ok
+            return ok
+        ok = self._classify(entry)
+        self._last_included = ok
+        return ok
+
+    def _classify(self, entry):
+        prefix = self.prefix
+        if entry.tag == "Network":
+            msg = entry.message
+            thread = entry.thread
+            if msg.startswith("--> "):
+                if msg.startswith("--> END"):
+                    block = self._blocks.get(thread, {})
+                    matched = bool(block.get("matched"))
+                    if block:
+                        block["headers_done"] = True
+                    return matched and self.show_end_markers
+                url = extract_url(msg)
+                matched = bool(prefix) and (
+                    prefix in url if url else prefix in msg)
+                self._blocks[thread] = {"matched": matched,
+                                        "headers_done": False}
+                return matched          # API address line
+            if msg.startswith("<-- "):
+                if msg.startswith("<-- END"):
+                    block = self._blocks.pop(thread, {})
+                    matched = bool(block.get("matched"))
+                    return matched and self.show_end_markers
+                url = extract_url(msg)
+                block = self._blocks.get(thread, {})
+                if url:
+                    matched = bool(prefix) and prefix in url
+                else:
+                    matched = bool(block.get("matched"))
+                self._blocks[thread] = {"matched": matched,
+                                        "headers_done": False}
+                return matched          # API address line
+            block = self._blocks.get(thread)
+            if not block or not block["matched"]:
+                return False
+            if not block["headers_done"] and HEADER_RE.match(msg):
+                return self.show_headers
+            block["headers_done"] = True
+            return True                 # body
+        if not self.show_other_tags or not prefix:
+            return False
+        return prefix in entry.message
 
 
 _JSON_DECODER = json.JSONDecoder()
@@ -157,12 +283,24 @@ class App:
         self.package = PACKAGE_PREFIX
         self.connected = False
         self.generation = 0          # bumped on device/package change
-        self.log_lines = []          # [(priority, text)]
+        self.log_lines = []          # [LogEntry]
         self.log_queue = queue.Queue()
         self.frame_image = None      # latest PIL image from the device
         self.frame_lock = threading.Lock()
         self.procs = []              # child processes to kill on exit
         self.dest_dir = DOWNLOADS    # where LOG / PNG files are saved
+
+        cfg = load_config()
+        self.only_bff = BooleanVar(value=False)
+        self.bff_prefix = str(cfg.get("bff_prefix") or DEFAULT_BFF_PREFIX)
+        self.bff_show_headers = BooleanVar(
+            value=bool(cfg.get("bff_show_headers", False)))
+        self.bff_show_end_markers = BooleanVar(
+            value=bool(cfg.get("bff_show_end_markers", False)))
+        self.bff_show_other_tags = BooleanVar(
+            value=bool(cfg.get("bff_show_other_tags", False)))
+        self._bff_matcher = None
+        self._bff_flags = []         # visibility flags aligned with log_lines
 
         self._build_ui()
 
@@ -233,6 +371,11 @@ class App:
         Checkbutton(controls, text="pretty-print json",
                     variable=self.pretty_json,
                     command=self._rerender_log).pack(side=LEFT, padx=6)
+        Checkbutton(controls, text="ONLY-BFF",
+                    variable=self.only_bff,
+                    command=self._on_bff_toggle).pack(side=LEFT, padx=(3, 0))
+        Button(controls, text="Configure",
+               command=self._open_bff_dialog).pack(side=LEFT, padx=(2, 3))
         Button(controls, text="Change dst folder",
                command=self._change_dest_dir).pack(side=RIGHT, padx=2)
         Button(controls, text="PNG", width=6,
@@ -276,8 +419,79 @@ class App:
 
     def _clear_log(self, note):
         self.log_lines.clear()
-        self.log_queue.put(("meta", note))
+        self._put_meta(note)
         self._rerender_log()
+
+    def _put_meta(self, note):
+        self.log_queue.put(LogEntry("meta", note, "", "", note, False))
+
+    def _new_bff_matcher(self):
+        return BffMatcher(
+            self.bff_prefix,
+            self.bff_show_headers.get(),
+            self.bff_show_end_markers.get(),
+            self.bff_show_other_tags.get())
+
+    def _on_bff_toggle(self):
+        self._rerender_log()
+
+    def _open_bff_dialog(self):
+        dlg = Toplevel(self.root)
+        dlg.title("ONLY-BFF filter")
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        body = Frame(dlg, padx=12, pady=10)
+        body.pack(fill=BOTH, expand=True)
+        Label(body, text="API CALL:").grid(row=0, column=0, sticky="w")
+        prefix_var = StringVar(value=self.bff_prefix)
+        entry = Entry(body, textvariable=prefix_var, width=44)
+        entry.grid(row=0, column=1, sticky="ew", padx=(6, 0), pady=(0, 8))
+        headers_var = BooleanVar(value=self.bff_show_headers.get())
+        end_var = BooleanVar(value=self.bff_show_end_markers.get())
+        other_var = BooleanVar(value=self.bff_show_other_tags.get())
+        Checkbutton(body, text="Headers (request / response)",
+                    variable=headers_var).grid(
+            row=1, column=0, columnspan=2, sticky="w")
+        Checkbutton(body, text="END markers (--> END / <-- END HTTP)",
+                    variable=end_var).grid(
+            row=2, column=0, columnspan=2, sticky="w")
+        Checkbutton(body, text="Other-tag logs (PzuLogger etc.)"
+                              " + stack traces",
+                    variable=other_var).grid(
+            row=3, column=0, columnspan=2, sticky="w")
+        btns = Frame(body)
+        btns.grid(row=4, column=0, columnspan=2, sticky="e", pady=(10, 0))
+
+        def apply(prefix, headers, end_markers, other):
+            self.bff_prefix = prefix or DEFAULT_BFF_PREFIX
+            self.bff_show_headers.set(headers)
+            self.bff_show_end_markers.set(end_markers)
+            self.bff_show_other_tags.set(other)
+            save_config({
+                "bff_prefix": self.bff_prefix,
+                "bff_show_headers": headers,
+                "bff_show_end_markers": end_markers,
+                "bff_show_other_tags": other,
+            })
+            if self.only_bff.get():
+                self._rerender_log()
+            dlg.destroy()
+
+        def on_save():
+            prefix = prefix_var.get().strip() or DEFAULT_BFF_PREFIX
+            apply(prefix, headers_var.get(), end_var.get(), other_var.get())
+
+        def on_clear():
+            apply(DEFAULT_BFF_PREFIX, False, False, False)
+
+        Button(btns, text="SAVE", width=8,
+               command=on_save).pack(side=LEFT, padx=(0, 6))
+        Button(btns, text="CLEAR", width=8,
+               command=on_clear).pack(side=LEFT)
+        dlg.bind("<Return>", lambda e: on_save())
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        entry.focus_set()
+        dlg.grab_set()
 
     def _open_scrcpy(self):
         if self.serial:
@@ -304,7 +518,7 @@ class App:
             title="Save logs / screenshots to…", initialdir=self.dest_dir)
         if folder:
             self.dest_dir = Path(folder)
-            self.log_queue.put(("meta", f"--- saving to {folder} ---"))
+            self._put_meta(f"--- saving to {folder} ---")
 
     def _save_log(self):
         if not (self.serial and self.connected):
@@ -395,27 +609,37 @@ class App:
     def _logcat_single(self, gen, serial, pkg):
         pid = self._pid_of(pkg)
         if not pid:
-            self.log_queue.put(("meta", f"--- waiting for {pkg} to run ---"))
+            self._put_meta(f"--- waiting for {pkg} to run ---")
             while self.generation == gen and not pid:
                 time.sleep(2)
                 pid = self._pid_of(pkg)
             if self.generation != gen:
                 return
-        self.log_queue.put(("meta", f"--- attached to {pkg} (pid {pid}) ---"))
+        self._put_meta(f"--- attached to {pkg} (pid {pid}) ---")
         proc = subprocess.Popen(
             adb_cmd(serial, "logcat", "-v", "threadtime", "--pid", pid),
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.procs.append(proc)
+        last = None
         for raw in proc.stdout:
             if self.generation != gen:
                 break
             line = raw.decode(errors="replace").rstrip("\n")
-            prio = logcat_priority(line)
-            if prio:
-                self.log_queue.put((prio, line))
+            parsed = parse_logcat_line(line)
+            if parsed:
+                tag, thread, prio, message = parsed
+                self.log_queue.put(
+                    LogEntry(prio, line, tag, thread, message, False))
+                last = (prio, tag, thread)
+            elif last and line.strip() and line[:1].isspace():
+                prio, tag, thread = last
+                self.log_queue.put(
+                    LogEntry(prio, line, tag, thread, line, True))
+            elif line.strip():
+                last = None
         proc.kill()
         if self.generation == gen:   # process died (app restart?)
-            self.log_queue.put(("meta", f"--- {pkg} (pid {pid}) ended ---"))
+            self._put_meta(f"--- {pkg} (pid {pid}) ended ---")
             time.sleep(1)
 
     def _pids_with_prefix(self, serial, prefix):
@@ -437,16 +661,15 @@ class App:
         every 2 s so apps starting/stopping are picked up live."""
         pids = self._pids_with_prefix(serial, prefix)
         if not pids:
-            self.log_queue.put(
-                ("meta", f"--- waiting for a process matching {prefix}* ---"))
+            self._put_meta(
+                f"--- waiting for a process matching {prefix}* ---")
             while self.generation == gen and not pids:
                 time.sleep(2)
                 pids = self._pids_with_prefix(serial, prefix)
             if self.generation != gen:
                 return
-        self.log_queue.put(("meta",
-                            f"--- following {prefix}* "
-                            f"({len(pids)} running process(es)) ---"))
+        self._put_meta(f"--- following {prefix}* "
+                       f"({len(pids)} running process(es)) ---")
         pid_set = set(pids)
 
         def refresh():
@@ -462,37 +685,60 @@ class App:
             adb_cmd(serial, "logcat", "-v", "threadtime"),
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.procs.append(proc)
+        last = None
         for raw in proc.stdout:
             if self.generation != gen:
                 break
             line = raw.decode(errors="replace").rstrip("\n")
-            parts = line.split(None, 5)
-            if (len(parts) >= 5 and parts[4] in PRIORITY_ORDER
-                    and parts[2] in pid_set):
-                self.log_queue.put((parts[4], line))
+            parsed = parse_logcat_line(line)
+            if parsed:
+                tag, thread, prio, message = parsed
+                pid = thread.split("-", 1)[0]
+                if pid in pid_set:
+                    self.log_queue.put(
+                        LogEntry(prio, line, tag, thread, message, False))
+                    last = (prio, tag, thread)
+                else:
+                    last = None
+            elif last and line.strip() and line[:1].isspace():
+                prio, tag, thread = last
+                self.log_queue.put(
+                    LogEntry(prio, line, tag, thread, line, True))
+            elif line.strip():
+                last = None
         proc.kill()
         if self.generation == gen:
-            self.log_queue.put(("meta", "--- logcat stream ended ---"))
+            self._put_meta("--- logcat stream ended ---")
             time.sleep(1)
 
-    def _passes_filter(self, prio):
+    def _passes_level(self, prio):
         if prio == "meta":
             return True
         minimum = LEVEL_MIN[self.level_combo.get()]
         return PRIORITY_ORDER.index(prio) >= PRIORITY_ORDER.index(minimum)
 
-    def _append_log_line(self, prio, line):
-        if prio != "meta" and self.pretty_json.get():
+    def _append_log_line(self, entry):
+        line = entry.line
+        if entry.prio != "meta" and self.pretty_json.get():
             line = prettify_json(line)
-        self.log_text.insert(END, line + "\n",
-                             prio if prio in ("W", "E", "F", "meta") else ())
+        self.log_text.insert(
+            END, line + "\n",
+            entry.prio if entry.prio in ("W", "E", "F", "meta") else ())
 
     def _rerender_log(self):
         self.log_text.config(state=NORMAL)
         self.log_text.delete("1.0", END)
-        for prio, line in self.log_lines:
-            if self._passes_filter(prio):
-                self._append_log_line(prio, line)
+        only_bff = self.only_bff.get()
+        self._bff_matcher = self._new_bff_matcher() if only_bff else None
+        self._bff_flags = []
+        for entry in self.log_lines:
+            if only_bff:
+                show = self._bff_matcher.accepts(entry)
+                self._bff_flags.append(show)
+            else:
+                show = self._passes_level(entry.prio)
+            if show:
+                self._append_log_line(entry)
         self.log_text.config(state=DISABLED)
         self.log_text.see(END)
 
@@ -561,19 +807,30 @@ class App:
         except queue.Empty:
             pass
         if batch:
+            old_len = len(self.log_lines)
             self.log_lines.extend(batch)
             if len(self.log_lines) > MAX_LOG_LINES:
                 del self.log_lines[:len(self.log_lines) - MAX_LOG_LINES]
                 self._rerender_log()
             else:
-                at_end = self.log_text.yview()[1] > 0.97
-                self.log_text.config(state=NORMAL)
-                for prio, line in batch:
-                    if self._passes_filter(prio):
-                        self._append_log_line(prio, line)
-                self.log_text.config(state=DISABLED)
-                if at_end:
-                    self.log_text.see(END)
+                only_bff = self.only_bff.get()
+                if only_bff and (self._bff_matcher is None
+                                 or len(self._bff_flags) != old_len):
+                    self._rerender_log()
+                else:
+                    at_end = self.log_text.yview()[1] > 0.97
+                    self.log_text.config(state=NORMAL)
+                    for entry in batch:
+                        if only_bff:
+                            show = self._bff_matcher.accepts(entry)
+                            self._bff_flags.append(show)
+                        else:
+                            show = self._passes_level(entry.prio)
+                        if show:
+                            self._append_log_line(entry)
+                    self.log_text.config(state=DISABLED)
+                    if at_end:
+                        self.log_text.see(END)
 
         # Show the newest video frame, scaled to the right column
         with self.frame_lock:
