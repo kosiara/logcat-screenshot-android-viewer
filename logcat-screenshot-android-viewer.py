@@ -582,10 +582,14 @@ class App:
     def _load_packages(self, serial):
         out = run_adb(serial, "shell", "pm", "list", "packages",
                       timeout=15) or ""
-        pkgs = sorted(line.removeprefix("package:").strip()
-                      for line in out.splitlines() if line.startswith("package:"))
-        matching = [p for p in pkgs if p.startswith(PACKAGE_PREFIX)] or pkgs
-        self.root.after(0, lambda: self.package_combo.configure(values=matching))
+        pkgs = sorted({line.removeprefix("package:").strip()
+                       for line in out.splitlines()
+                       if line.startswith("package:")})
+        # Show every package, with pl.* first 
+        ordered = ([p for p in pkgs if p.startswith("pl.")]
+                   + [p for p in pkgs if not p.startswith("pl.")])
+        self.root.after(
+            0, lambda: self.package_combo.configure(values=ordered))
 
     def _pid_of(self, package):
         if not package:
