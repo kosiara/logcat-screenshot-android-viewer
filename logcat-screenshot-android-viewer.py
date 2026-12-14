@@ -4,7 +4,8 @@ r"""Android logcat + screencast viewer.
 Top:    device picker + Connected / Not connected status.
 Middle: editable package combo (pre-filled with PACKAGE_PREFIX); a trailing *
         acts as a wildcard, e.g. "com*" follows every process starting with com.
-Left:   logcat of the selected package (Info / Warn / Error filter,
+Left:   logcat of the selected package (Verbose / Debug / Info / Warn /
+        Error filter,
         optional pretty-printing of JSON found in log lines,
         ONLY-BFF = show only matching BFF API exchanges (Configure opens a
         popup for the API path prefix and what to include),
@@ -82,7 +83,8 @@ SCRCPY = shutil.which("scrcpy")
 DOWNLOADS = Path.home() / "Downloads"
 
 PRIORITY_ORDER = "VDIWEF"
-LEVEL_MIN = {"Info": "I", "Warn": "W", "Error": "E"}
+LEVEL_MIN = {"Verbose": "V", "Debug": "D", "Info": "I",
+             "Warn": "W", "Error": "E"}
 MAX_LOG_LINES = 20000
 
 DEFAULT_BFF_PREFIX = "/bff/"
@@ -158,7 +160,7 @@ def parse_logcat_line(line):
     if parts[4] in PRIORITY_ORDER:
         tag_msg = parts[5] if len(parts) == 6 else ""
         tag, sep, msg = tag_msg.partition(":")
-        return tag, f"{parts[2]}-{parts[3]}", parts[4], msg.lstrip()
+        return tag.strip(), f"{parts[2]}-{parts[3]}", parts[4], msg.lstrip()
     return None
 
 
@@ -362,8 +364,8 @@ class App:
         Label(controls, text="Level:").pack(side=LEFT)
         self.level_combo = ttk.Combobox(
             controls, state="readonly", width=8,
-            values=["Info", "Warn", "Error"])
-        self.level_combo.set("Info")
+            values=["Verbose", "Debug", "Info", "Warn", "Error"])
+        self.level_combo.set("Debug")
         self.level_combo.pack(side=LEFT, padx=6)
         self.level_combo.bind("<<ComboboxSelected>>",
                               lambda e: self._rerender_log())

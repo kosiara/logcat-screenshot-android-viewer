@@ -16,8 +16,9 @@ A single-file Python/tkinter desktop app for inspecting a connected Android devi
   installed packages matching it.
 - **Live logcat** (left pane, 2/3 width) filtered to the selected app's process:
   attaches by PID, re-attaches automatically when the app restarts, colors warnings
-  and errors. A **Level** filter switches between Info, Warn and Error (each level
-  includes the more severe ones).
+  and errors. A **Level** filter switches between Verbose, Debug, Info, Warn and
+  Error (each level includes the more severe ones; defaults to Debug so OkHttp
+  `Network` logs are visible).
 - **LOG button** — saves the last hour of the app's logcat to a folder you pick.
 - **PNG button** — saves a screenshot of the device screen to `~/Downloads`.
 - **Live screencast** (right pane, 1/3 width) — the device's H.264 `screenrecord`
