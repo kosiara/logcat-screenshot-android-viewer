@@ -1,0 +1,73 @@
+name: Release macOS binary
+
+# Builds the app with PyInstaller and attaches it to a GitHub Release.
+# Trigger: push a tag like v1.0.0 (or run manually from the Actions tab,
+# which only uploads the zip as a workflow artifact).
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  SCRCPY_VERSION: "5.2"
+
+jobs:
+  build-macos:
+    runs-on: macos-latest   # Apple Silicon (arm64)
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"   # setup-python builds include tkinter
+
+      - name: Stage vendored adb and scrcpy
+        run: |
+          mkdir -p vendor/platform-tools vendor/scrcpy dl
+          curl -sL -o dl/platform-tools.zip \
+            "https://dl.google.com/android/repository/platform-tools-latest-darwin.zip"
+          curl -sL -o dl/scrcpy.tar.gz \
+            "https://github.com/Genymobile/scrcpy/releases/download/v${SCRCPY_VERSION}/scrcpy-macos-aarch64-v${SCRCPY_VERSION}.tar.gz"
+          unzip -q dl/platform-tools.zip -d dl
+          tar xzf dl/scrcpy.tar.gz -C dl
+          cp dl/platform-tools/adb dl/platform-tools/NOTICE.txt vendor/platform-tools/
+          cp "dl/scrcpy-macos-aarch64-v${SCRCPY_VERSION}/scrcpy" \
+             "dl/scrcpy-macos-aarch64-v${SCRCPY_VERSION}/scrcpy-server" \
+             "dl/scrcpy-macos-aarch64-v${SCRCPY_VERSION}/LICENSE" vendor/scrcpy/
+
+      - name: Install build dependencies
+        run: pip install -r requirements.txt pyinstaller
+
+      - name: Build app bundle
+        run: |
+          python -m PyInstaller --noconfirm --clean --onedir --windowed \
+            --name LogcatViewer --osx-bundle-identifier com.kosiara.logcatviewer \
+            --collect-all av \
+            --add-binary "vendor/platform-tools/adb:vendor/platform-tools" \
+            --add-binary "vendor/scrcpy/scrcpy:vendor/scrcpy" \
+            --add-data "vendor/scrcpy/scrcpy-server:vendor/scrcpy" \
+            --add-data "vendor/scrcpy/LICENSE:vendor/scrcpy" \
+            --add-data "vendor/platform-tools/NOTICE.txt:vendor/platform-tools" \
+            logcat-screenshot-android-viewer.py
+
+      - name: Zip app bundle (ditto preserves symlinks and exec bits)
+        run: ditto -c -k --sequesterRsrc --keepParent dist/LogcatViewer.app LogcatViewer-macos-arm64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LogcatViewer-macos-arm64
+          path: LogcatViewer-macos-arm64.zip
+
+      - name: Attach to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: LogcatViewer-macos-arm64.zip
+          generate_release_notes: true
+          body: |
+            Unsigned build — after unzipping, clear the quarantine flag once:
+            `xattr -dr com.apple.quarantine LogcatViewer.app`

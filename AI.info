@@ -101,6 +101,43 @@ PyInstaller spec file or additional binary entries for dependencies that
 automatic collection misses. Build once per platform/architecture; PyInstaller
 does not cross-compile between macOS and Windows.
 
+## Verified on macOS (2026-12-23)
+
+The example macOS build above was executed and works (Python 3.14.11,
+PyInstaller 6.22.3, Apple Silicon). Findings:
+
+- The official scrcpy macOS release archive (`scrcpy-macos-aarch64-v5.2.tar.gz`)
+  is statically linked — `otool -L` shows only system frameworks, so no dylib
+  staging is needed; the Homebrew-relocation concern above does not apply to it.
+  The archive also ships `scrcpy-server` and its own universal `adb`.
+- Google's `platform-tools-latest-darwin.zip` adb is a universal binary that
+  links only system libraries (PyInstaller thins it to the build arch).
+- PyInstaller places `vendor/` under `Contents/Frameworks` (= `sys._MEIPASS`,
+  which `__file__` resolves into) with exec bits preserved; the app's startup
+  bundle validation passes.
+- Zip for distribution with
+  `ditto -c -k --sequesterRsrc --keepParent dist/LogcatViewer.app <name>.zip`
+  (plain `zip -r` can break symlinks/resource metadata). Result: ~41 MB.
+- Unsigned builds are quarantined when downloaded; users must run
+  `xattr -dr com.apple.quarantine LogcatViewer.app` once (or the app must be
+  signed/notarized as described above).
+
+## Automated releases
+
+`.github/workflows/release.yml` builds the bundle on `macos-latest` (arm64) and
+attaches `LogcatViewer-macos-arm64.zip` to a GitHub Release whenever a `v*` tag
+is pushed:
+
+```sh
+git tag v1.0.0 && git push origin v1.0.0
+```
+
+It downloads adb/scrcpy from the official distributions at build time (pinned
+via `SCRCPY_VERSION`), so `vendor/` stays out of git. A manual run from the
+Actions tab uploads the zip as a workflow artifact without creating a release.
+An Intel build would need a matching runner (e.g. `macos-15-intel`) and the
+`scrcpy-macos-x86_64` archive.
+
 ## Release checks
 
 - On a clean target machine without Python, adb, scrcpy or Homebrew, launch the
