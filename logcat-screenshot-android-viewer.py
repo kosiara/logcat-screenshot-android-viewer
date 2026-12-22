@@ -54,14 +54,17 @@ Then run with: .venv\Scripts\python logcat-screenshot-android-viewer.py
 # User-editable configuration
 # ======================================================================
 PACKAGE_PREFIX = "com."
+IS_EXECUTABLE_STANDALONE_BUILD = False
 # ======================================================================
 
 import io
 import json
+import os
 import queue
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from collections import namedtuple
@@ -70,17 +73,35 @@ from pathlib import Path
 from tkinter import *
 from tkinter import filedialog, messagebox, ttk
 
+if getattr(sys, "frozen", False):
+    IS_EXECUTABLE_STANDALONE_BUILD = True
+
 from PIL import Image, ImageTk
 
 try:
     import av  # PyAV, for decoding the device's H.264 stream
-except ImportError:
+except ImportError as exc:
     av = None
+    AV_IMPORT_ERROR = str(exc)
+else:
+    AV_IMPORT_ERROR = None
 
-ADB = shutil.which("adb") or str(
-    Path.home() / "Library/Android/sdk/platform-tools/adb")
-SCRCPY = shutil.which("scrcpy")
+if IS_EXECUTABLE_STANDALONE_BUILD:
+    bundle_dir = Path(__file__).resolve().parent
+    executable_suffix = ".exe" if sys.platform == "win32" else ""
+    ADB = str(bundle_dir / "vendor" / "platform-tools" / f"adb{executable_suffix}")
+    SCRCPY = str(bundle_dir / "vendor" / "scrcpy" / f"scrcpy{executable_suffix}")
+    SCRCPY_SERVER = str(bundle_dir / "vendor" / "scrcpy" / "scrcpy-server")
+else:
+    ADB = shutil.which("adb") or str(
+        Path.home() / "Library/Android/sdk/platform-tools/adb")
+    SCRCPY = shutil.which("scrcpy")
+    SCRCPY_SERVER = None
 DOWNLOADS = Path.home() / "Downloads"
+ADB_CREATION_FLAGS = (
+    subprocess.CREATE_NO_WINDOW
+    if IS_EXECUTABLE_STANDALONE_BUILD and sys.platform == "win32" else 0
+)
 
 PRIORITY_ORDER = "VDIWEF"
 LEVEL_MIN = {"Verbose": "V", "Debug": "D", "Info": "I",
@@ -92,6 +113,24 @@ CONFIG_PATH = Path.home() / ".logcat-screenshot-android-viewer.json"
 URL_RE = re.compile(r"https?://\S+")
 HEADER_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+:\s")
 LogEntry = namedtuple("LogEntry", "prio line tag thread message cont")
+
+
+def bundled_dependency_errors():
+    if not IS_EXECUTABLE_STANDALONE_BUILD:
+        return []
+    required = [Path(ADB), Path(SCRCPY), Path(SCRCPY_SERVER)]
+    if sys.platform == "win32":
+        required.extend(Path(ADB).parent / name
+                        for name in ("AdbWinApi.dll", "AdbWinUsbApi.dll"))
+    errors = [f"Missing bundled file: {path}" for path in required
+              if not path.is_file()]
+    if sys.platform != "win32":
+        errors.extend(f"Bundled executable is not executable: {path}"
+                      for path in required[:2]
+                      if path.is_file() and not os.access(path, os.X_OK))
+    if av is None:
+        errors.append(f"Could not load bundled PyAV: {AV_IMPORT_ERROR}")
+    return errors
 
 
 def load_config():
@@ -121,7 +160,7 @@ def run_adb(serial, *args, timeout=5, binary=False):
     try:
         out = subprocess.run(
             adb_cmd(serial, *args), capture_output=True, timeout=timeout,
-            check=True).stdout
+            check=True, creationflags=ADB_CREATION_FLAGS).stdout
         return out if binary else out.decode(errors="replace")
     except (subprocess.SubprocessError, OSError):
         return None
@@ -279,6 +318,13 @@ class App:
         self.root = Tk()
         self.root.title("Android logcat & screen viewer")
         self.root.geometry("1280x800")
+        errors = bundled_dependency_errors()
+        if errors:
+            self.root.withdraw()
+            messagebox.showerror("Incomplete application bundle",
+                                 "\n".join(errors), parent=self.root)
+            self.root.destroy()
+            return
 
         self.devices = {}            # serial -> display string
         self.serial = None
@@ -497,7 +543,15 @@ class App:
 
     def _open_scrcpy(self):
         if self.serial:
-            self.procs.append(subprocess.Popen([SCRCPY, "-s", self.serial]))
+            env = os.environ.copy()
+            if IS_EXECUTABLE_STANDALONE_BUILD:
+                env["ADB"] = ADB
+                env["SCRCPY_SERVER_PATH"] = SCRCPY_SERVER
+            try:
+                self.procs.append(subprocess.Popen(
+                    [SCRCPY, "-s", self.serial], env=env))
+            except OSError as exc:
+                messagebox.showerror("scrcpy", f"Failed to launch scrcpy: {exc}")
 
     def _clear_device_logcat(self):
         if not (self.serial and self.connected):
@@ -624,7 +678,8 @@ class App:
         self._put_meta(f"--- attached to {pkg} (pid {pid}) ---")
         proc = subprocess.Popen(
             adb_cmd(serial, "logcat", "-v", "threadtime", "--pid", pid),
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=ADB_CREATION_FLAGS)
         self.procs.append(proc)
         last = None
         for raw in proc.stdout:
@@ -689,7 +744,8 @@ class App:
         threading.Thread(target=refresh, daemon=True).start()
         proc = subprocess.Popen(
             adb_cmd(serial, "logcat", "-v", "threadtime"),
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=ADB_CREATION_FLAGS)
         self.procs.append(proc)
         last = None
         for raw in proc.stdout:
@@ -751,6 +807,7 @@ class App:
     # ------------------------------------------------------ Screencast
 
     def _video_worker(self):
+        fallback_reported = False
         while True:
             gen, serial = self.generation, self.serial
             if not (serial and self.connected):
@@ -760,8 +817,15 @@ class App:
             # frames when the screen changes, so this fills the gap).
             self._screencap_frame(serial)
             if av and self._stream_h264(gen, serial):
+                if fallback_reported:
+                    self._put_meta("--- H.264 screen stream resumed ---")
+                    fallback_reported = False
                 continue
             # Fallback: ~1 fps screenshot polling
+            if not fallback_reported:
+                reason = "PyAV unavailable" if av is None else "H.264 stream failed or produced no frames"
+                self._put_meta(f"--- {reason}; using screenshot polling ---")
+                fallback_reported = True
             self._screencap_frame(serial)
             time.sleep(1)
 
@@ -781,7 +845,8 @@ class App:
         proc = subprocess.Popen(
             adb_cmd(serial, "exec-out", "screenrecord",
                     "--output-format=h264", "--time-limit=179", "-"),
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=ADB_CREATION_FLAGS)
         self.procs.append(proc)
         got_frames = False
         try:

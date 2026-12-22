@@ -41,11 +41,17 @@ A single-file Python/tkinter desktop app for inspecting a connected Android devi
 python3 logcat-screenshot-android-viewer.py
 ```
 
-Configuration is a single variable at the top of the script:
+Configuration is at the top of the script:
 
 ```python
 PACKAGE_PREFIX = "com."
+IS_EXECUTABLE_STANDALONE_BUILD = False
 ```
 
 Set it to your app's package prefix (e.g. `com.mycompany.`) so the package dropdown
 lists only your apps.
+
+`IS_EXECUTABLE_STANDALONE_BUILD` is `False` when running the script normally and
+automatically becomes `True` in a PyInstaller-frozen build. Build mode uses the
+bundled ADB and scrcpy tools instead of `PATH`. See [AI.info](AI.info) for the
+required bundle layout, packaging and release checks.

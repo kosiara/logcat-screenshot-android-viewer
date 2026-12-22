@@ -1,0 +1,126 @@
+# Standalone builds
+
+The source script runs as before. PyInstaller sets `sys.frozen`, making
+`IS_EXECUTABLE_STANDALONE_BUILD` true automatically; do not edit the source
+constant for a release. A frozen build must not rely on Python, Homebrew,
+Android Studio, adb or scrcpy being installed on the user's machine.
+
+## Required bundle layout
+
+Paths are relative to the main script's `__file__` at runtime (PyInstaller's
+bundle resource directory, not the current working directory):
+
+```text
+vendor/
+  platform-tools/
+    adb                         # macOS
+    adb.exe                     # Windows instead of adb
+    AdbWinApi.dll               # Windows
+    AdbWinUsbApi.dll            # Windows
+  scrcpy/
+    scrcpy                      # macOS
+    scrcpy.exe                  # Windows instead of scrcpy
+    scrcpy-server               # exact version matching the scrcpy client
+    ...                         # scrcpy's platform-specific shared libraries
+```
+
+Stage only the files for the build platform. The bundled app supplies the
+absolute adb path through `ADB` and the server path through
+`SCRCPY_SERVER_PATH` to scrcpy. It validates their presence and the PyAV import
+at startup. It reports H.264 failures in the log pane before falling back to
+screenshot polling. Native libraries must still be checked in a clean-machine
+test; presence of the main executables does not prove they can start.
+
+Use the official Android SDK Platform Tools and scrcpy distributions. On
+Windows use a matching-architecture scrcpy release and its dependent DLLs;
+stage `scrcpy-server` under exactly that name. On macOS, provide a matching
+scrcpy client and server and collect the client's full transitive dependency
+tree (SDL, FFmpeg, libusb, etc.). A Homebrew `scrcpy` executable alone is not
+portable: its dylibs can refer to Homebrew paths and must be included with
+relocatable load paths. Treat PyInstaller's binary collection as a starting
+point, and inspect with `otool -L` and test on a machine without Homebrew.
+Check redistribution licenses and provide required notices for all included
+components, including their transitive libraries.
+
+## Build
+
+Build on the target operating system and architecture in a clean environment
+with a Python installation that includes working Tkinter. Install the project's
+`requirements.txt` and PyInstaller in a build-only virtual environment; pin the
+versions for reproducible releases. `--collect-all av` collects PyAV modules,
+data and native binaries; PyInstaller collects Python, Tkinter and Pillow.
+Native libraries and any hidden imports still require validation.
+
+Example macOS build after staging the files above:
+
+```sh
+python3 -m venv .build-venv
+.build-venv/bin/python -m pip install -r requirements.txt pyinstaller
+.build-venv/bin/python -m PyInstaller --noconfirm --clean --onedir --windowed \
+  --name LogcatViewer --osx-bundle-identifier com.example.logcatviewer \
+  --collect-all av \
+  --add-binary "vendor/platform-tools/adb:vendor/platform-tools" \
+  --add-binary "vendor/scrcpy/scrcpy:vendor/scrcpy" \
+  --add-data "vendor/scrcpy/scrcpy-server:vendor/scrcpy" \
+  logcat-screenshot-android-viewer.py
+```
+
+Inspect `dist/LogcatViewer.app`, including its native dependencies. Ensure the
+bundled executables retain execute permissions. Build separate Apple Silicon
+and Intel releases unless the interpreter and every bundled native component
+are suitable for a tested universal build. Create a DMG containing the app
+bundle, preserving symlinks. For distribution outside the App Store, sign all
+nested code and the app with Developer ID using hardened runtime, notarize via
+`notarytool`, staple the ticket, and verify Gatekeeper on a clean Mac. A DMG is
+the distribution container, not a single executable.
+
+Example Windows PowerShell build, after staging the files above:
+
+```powershell
+py -m venv .build-venv
+.\.build-venv\Scripts\python -m pip install -r requirements.txt pyinstaller
+.\.build-venv\Scripts\python -m PyInstaller --noconfirm --clean --onedir --windowed `
+  --name LogcatViewer --collect-all av `
+  --add-binary "vendor/platform-tools/adb.exe:vendor/platform-tools" `
+  --add-binary "vendor/platform-tools/AdbWinApi.dll:vendor/platform-tools" `
+  --add-binary "vendor/platform-tools/AdbWinUsbApi.dll:vendor/platform-tools" `
+  --add-binary "vendor/scrcpy/scrcpy.exe:vendor/scrcpy" `
+  --add-binary "vendor/scrcpy/*.dll:vendor/scrcpy" `
+  --add-data "vendor/scrcpy/scrcpy-server:vendor/scrcpy" `
+  logcat-screenshot-android-viewer.py
+```
+
+Test the onedir build first. After it works, repeat the command using
+`--onefile` instead of `--onedir` to create `dist/LogcatViewer.exe`. The EXE
+extracts its support files to a temporary directory on startup; test cleanup
+and antivirus behavior. Sign and timestamp the final EXE with an appropriate
+code-signing certificate. Signing does not guarantee SmartScreen acceptance.
+
+The commands above are templates, not verified releases. When necessary, use a
+PyInstaller spec file or additional binary entries for dependencies that
+automatic collection misses. Build once per platform/architecture; PyInstaller
+does not cross-compile between macOS and Windows.
+
+## Release checks
+
+- On a clean target machine without Python, adb, scrcpy or Homebrew, launch the
+  packaged app from Finder or Explorer and confirm startup has no bundle errors.
+- Authorize a real Android device, check device/package selection and logcat,
+  save a screenshot and a log, and verify the live H.264 preview is smooth,
+  not merely the screenshot fallback.
+- Launch scrcpy, confirm screen mirroring and touch input, and verify it uses
+  the bundled adb and matching bundled server. Test a disconnected device and
+  app shutdown; adb may share an existing server with other Android tools, so
+  do not kill that server automatically.
+- Test missing files and PyAV import errors in a non-release copy, and verify
+  they are reported rather than silently using host tools.
+- Check Windows USB drivers and device USB-debugging authorization separately;
+  bundling adb does not install a driver or authorize a device.
+- Verify signatures, notarization and the downloaded release artifact on each
+  supported OS and architecture before publishing.
+
+References: https://pyinstaller.org/en/stable/runtime-information.html ,
+https://pyinstaller.org/en/stable/common-issues-and-pitfalls.html ,
+https://developer.android.com/tools/releases/platform-tools ,
+https://github.com/Genymobile/scrcpy/releases ,
+https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution .
