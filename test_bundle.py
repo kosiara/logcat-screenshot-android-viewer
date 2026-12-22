@@ -104,6 +104,26 @@ class BundleTests(unittest.TestCase):
         self.assertEqual(os.environ.get("PATH"), kwargs["env"].get("PATH"))
         self.assertEqual([popen.return_value], app.procs)
 
+    def test_scrcpy_launch_error_is_shown(self):
+        app = mock.Mock(serial="device", procs=[])
+        with mock.patch.object(viewer.subprocess, "Popen", side_effect=OSError("cannot launch")), \
+                mock.patch.object(viewer.messagebox, "showerror") as showerror:
+            viewer.App._open_scrcpy(app)
+        showerror.assert_called_once_with("scrcpy", "Failed to launch scrcpy: cannot launch")
+        self.assertEqual([], app.procs)
+
+    def test_video_fallback_is_reported_once_and_recovery_is_reported(self):
+        app = mock.Mock(generation=1, serial="device", connected=True)
+        app._stream_h264.side_effect = [False, False, True, StopIteration]
+        with mock.patch.object(viewer, "av", object()), \
+                mock.patch.object(viewer.time, "sleep"), \
+                self.assertRaises(StopIteration):
+            viewer.App._video_worker(app)
+        self.assertEqual([
+            mock.call("--- H.264 stream failed or produced no frames; using screenshot polling ---"),
+            mock.call("--- H.264 screen stream resumed ---"),
+        ], app._put_meta.call_args_list)
+
 
 if __name__ == "__main__":
     unittest.main()
