@@ -1,8 +1,9 @@
-name: Release macOS binary
+name: Release binaries
 
-# Builds the app with PyInstaller and attaches it to a GitHub Release.
+# Builds the app with PyInstaller on macOS and Windows and attaches both
+# archives to a GitHub Release.
 # Trigger: push a tag like v1.0.0 (or run manually from the Actions tab,
-# which only uploads the zip as a workflow artifact).
+# which only uploads the zips as workflow artifacts).
 
 on:
   push:
@@ -62,12 +63,79 @@ jobs:
           name: LogcatViewer-macos-arm64
           path: LogcatViewer-macos-arm64.zip
 
-      - name: Attach to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+  build-windows:
+    runs-on: windows-latest   # x64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
         with:
-          files: LogcatViewer-macos-arm64.zip
+          python-version: "3.13"   # setup-python builds include tkinter
+
+      - name: Stage vendored adb and scrcpy
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path vendor/platform-tools, vendor/scrcpy, dl | Out-Null
+          curl.exe -sL -o dl/platform-tools.zip "https://dl.google.com/android/repository/platform-tools-latest-windows.zip"
+          curl.exe -sL -o dl/scrcpy.zip "https://github.com/Genymobile/scrcpy/releases/download/v$env:SCRCPY_VERSION/scrcpy-win64-v$env:SCRCPY_VERSION.zip"
+          Expand-Archive dl/platform-tools.zip -DestinationPath dl
+          Expand-Archive dl/scrcpy.zip -DestinationPath dl
+          Copy-Item dl/platform-tools/adb.exe, dl/platform-tools/AdbWinApi.dll, dl/platform-tools/AdbWinUsbApi.dll, dl/platform-tools/NOTICE.txt vendor/platform-tools/
+          $scrcpyDir = "dl/scrcpy-win64-v$env:SCRCPY_VERSION"
+          Copy-Item "$scrcpyDir/scrcpy.exe", "$scrcpyDir/scrcpy-server", "$scrcpyDir/LICENSE.txt" vendor/scrcpy/
+          Copy-Item "$scrcpyDir/*.dll" vendor/scrcpy/
+
+      - name: Install build dependencies
+        run: pip install -r requirements.txt pyinstaller
+
+      - name: Build app (onedir)
+        shell: pwsh
+        run: |
+          # PyInstaller uses ';' as the SRC;DEST separator on Windows.
+          $vendorArgs = @(
+            "--add-binary", "vendor/platform-tools/adb.exe;vendor/platform-tools",
+            "--add-binary", "vendor/platform-tools/AdbWinApi.dll;vendor/platform-tools",
+            "--add-binary", "vendor/platform-tools/AdbWinUsbApi.dll;vendor/platform-tools",
+            "--add-data",   "vendor/platform-tools/NOTICE.txt;vendor/platform-tools",
+            "--add-binary", "vendor/scrcpy/scrcpy.exe;vendor/scrcpy",
+            "--add-data",   "vendor/scrcpy/scrcpy-server;vendor/scrcpy",
+            "--add-data",   "vendor/scrcpy/LICENSE.txt;vendor/scrcpy"
+          )
+          Get-ChildItem vendor/scrcpy/*.dll | ForEach-Object {
+            $vendorArgs += @("--add-binary", "vendor/scrcpy/$($_.Name);vendor/scrcpy")
+          }
+          python -m PyInstaller --noconfirm --clean --onedir --windowed `
+            --name LogcatViewer --collect-all av @vendorArgs `
+            logcat-screenshot-android-viewer.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Zip app folder
+        shell: pwsh
+        run: Compress-Archive -Path dist/LogcatViewer -DestinationPath LogcatViewer-windows-x64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LogcatViewer-windows-x64
+          path: LogcatViewer-windows-x64.zip
+
+  release:
+    needs: [build-macos, build-windows]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            LogcatViewer-macos-arm64.zip
+            LogcatViewer-windows-x64.zip
           generate_release_notes: true
           body: |
-            Unsigned build — after unzipping, clear the quarantine flag once:
-            `xattr -dr com.apple.quarantine LogcatViewer.app`
+            Unsigned builds.
+            - macOS (arm64): after unzipping, clear the quarantine flag once:
+              `xattr -dr com.apple.quarantine LogcatViewer.app`
+            - Windows (x64): unzip and run `LogcatViewer/LogcatViewer.exe`;
+              SmartScreen may require "More info → Run anyway".
