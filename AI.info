@@ -122,21 +122,48 @@ PyInstaller 6.22.3, Apple Silicon). Findings:
   `xattr -dr com.apple.quarantine LogcatViewer.app` once (or the app must be
   signed/notarized as described above).
 
+## Verified on Windows CI (2026-12-23)
+
+The Windows build was executed successfully on a GitHub `windows-latest` (x64)
+runner (Python 3.13, PyInstaller via pip, onedir `--windowed`). Findings:
+
+- The official `scrcpy-win64-v5.2.zip` ships everything scrcpy needs at the
+  archive root: `scrcpy.exe`, `scrcpy-server`, `SDL3.dll`,
+  `avcodec-63.dll`/`avformat-63.dll`/`avutil-61.dll`/`swresample-7.dll`,
+  `libusb-1.0.dll`, plus its own `AdbWinApi.dll`/`AdbWinUsbApi.dll` and
+  `adb.exe`. Bundling `scrcpy.exe` + `scrcpy-server` + all `*.dll` suffices.
+- Google's `platform-tools-latest-windows.zip` provides `adb.exe`,
+  `AdbWinApi.dll` and `AdbWinUsbApi.dll` — the exact set
+  `bundled_dependency_errors()` checks.
+- PyInstaller's `--add-binary`/`--add-data` SRC/DEST separator is `;` on
+  Windows (`:` on macOS). In onedir mode everything lands under
+  `dist/LogcatViewer/_internal/vendor/...`, which `__file__`-relative lookup
+  resolves correctly.
+- Artifact: `Compress-Archive` of `dist/LogcatViewer` → ~66 MB zip
+  (~166 MB unpacked); run `LogcatViewer/LogcatViewer.exe`. Unsigned, so
+  SmartScreen shows "More info → Run anyway" on first launch.
+- CI build success is not a functional test: launching the exe, device
+  authorization/USB drivers and the bundled scrcpy still need a check on a
+  real Windows machine (see Release checks).
+
 ## Automated releases
 
-`.github/workflows/release.yml` builds the bundle on `macos-latest` (arm64) and
-attaches `LogcatViewer-macos-arm64.zip` to a GitHub Release whenever a `v*` tag
-is pushed:
+`.github/workflows/release.yml` builds on `macos-latest` (arm64) and
+`windows-latest` (x64) in parallel; a final tag-gated `release` job collects
+both artifacts and attaches `LogcatViewer-macos-arm64.zip` and
+`LogcatViewer-windows-x64.zip` to one GitHub Release whenever a `v*` tag is
+pushed:
 
 ```sh
 git tag v1.0.0 && git push origin v1.0.0
 ```
 
-It downloads adb/scrcpy from the official distributions at build time (pinned
-via `SCRCPY_VERSION`), so `vendor/` stays out of git. A manual run from the
-Actions tab uploads the zip as a workflow artifact without creating a release.
-An Intel build would need a matching runner (e.g. `macos-15-intel`) and the
-`scrcpy-macos-x86_64` archive.
+Both jobs download adb/scrcpy from the official distributions at build time
+(pinned via `SCRCPY_VERSION`), so `vendor/` stays out of git. A manual run from
+the Actions tab uploads the zips as workflow artifacts without creating a
+release. The single release job exists so the two builds never race to create
+the same release. An Intel macOS build would need a matching runner
+(e.g. `macos-15-intel`) and the `scrcpy-macos-x86_64` archive.
 
 ## Release checks
 
